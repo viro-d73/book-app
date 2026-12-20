@@ -171,6 +171,7 @@ function load() {
   return mem || blank();
 }
 function save() {
+  S.settings.lastSaved = new Date().toISOString();
   const s = JSON.stringify(S); mem = JSON.parse(s);
   try { localStorage.setItem(KEY, s); } catch (e) {}
 }
@@ -252,11 +253,13 @@ function sortItems(list) {
 }
 
 /* ============ render shell ============ */
+const fmtStamp = iso => iso ? new Date(iso).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
 const TITLES = { library: ['Your shelf', 'Library'], tbr: ['Up next', 'To be read'], coll: ['Curated', 'Collections'], stats: ['Your year in pages', 'Progress report'] };
 function render(keepScroll = true) {
   const m = $('#main'), sc = keepScroll ? m.scrollTop : 0;
   const [k, t] = TITLES[UI.tab];
-  $('#hdr').innerHTML = '<h1><small>' + k + '</small>' + t + '</h1><button class="iconbtn" data-a="settings" aria-label="Settings">' + I.gear + '</button>';
+  const sv = UI.tab === 'library' && S.settings.lastSaved ? ' · saved ' + fmtStamp(S.settings.lastSaved).replace(/ 20(\d\d)/, ' ’$1') : '';
+  $('#hdr').innerHTML = '<h1><small>' + k + sv + '</small>' + t + '</h1><button class="iconbtn" data-a="settings" aria-label="Settings">' + I.gear + '</button>';
   const tabs = [['library', 'Library', I.lib], ['tbr', 'TBR', I.tbr], ['fab'], ['coll', 'Collections', I.coll], ['stats', 'Report', I.stats]];
   $('#nav').innerHTML = tabs.map(t => t[0] === 'fab'
     ? '<button class="fab" data-a="add" aria-label="Add">' + I.plus + '</button>'
@@ -563,6 +566,61 @@ function doSearch(q) {
   }, 400);
 }
 
+/* ============ CSV export / import ============ */
+const CSV_COLS = ['type', 'status', 'title', 'author', 'fandom', 'link', 'rating', 'pages', 'words', 'progress', 'ongoing', 'started', 'finished', 'added', 'genres', 'tags', 'collections', 'tldr', 'cover'];
+function toCSV() {
+  const q = v => { v = String(v ?? ''); return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
+  const rows = [CSV_COLS.join(',')];
+  S.items.forEach(i => rows.push([i.type, i.status, i.title, i.author, i.fandom, i.link, i.rating || '', i.pages || '', i.words || '', i.progress || 0, i.ongoing ? 'yes' : 'no',
+    i.startedAt, i.finishedAt, i.addedAt, (i.genres || []).join('; '), (i.tags || []).join('; '), (i.collections || []).map(collName).filter(Boolean).join('; '), i.tldr, i.cover].map(q).join(',')));
+  return rows.join('\r\n');
+}
+function parseCSV(t) {
+  t = t.replace(/^\uFEFF/, ''); const rows = []; let row = [], f = '', inq = false;
+  for (let k = 0; k < t.length; k++) {
+    const c = t[k];
+    if (inq) { if (c === '"') { if (t[k + 1] === '"') { f += '"'; k++; } else inq = false; } else f += c; }
+    else if (c === '"') inq = true;
+    else if (c === ',') { row.push(f); f = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && t[k + 1] === '\n') k++; row.push(f); f = ''; if (row.some(x => x !== '')) rows.push(row); row = []; }
+    else f += c;
+  }
+  row.push(f); if (row.some(x => x !== '')) rows.push(row);
+  return rows;
+}
+function importCSV(text) {
+  const rows = parseCSV(text); if (rows.length < 2) return null;
+  const head = rows[0].map(h => h.trim().toLowerCase()); if (!head.includes('title')) return null;
+  const split = v => (v || '').split(/[;|]/).map(x => x.trim()).filter(Boolean);
+  const key = i => [i.type, i.title, i.author].join('|').toLowerCase();
+  const have = new Set(S.items.map(key)); let added = 0, skipped = 0;
+  rows.slice(1).forEach(r => {
+    const o = {}; head.forEach((h, ix) => o[h] = (r[ix] || '').trim()); if (!o.title) return;
+    const st = ['reading', 'read', 'bought', 'tobuy'].includes(o.status) ? o.status : 'read';
+    const d = newDraft(o.type === 'fic' ? 'fic' : 'book', st);
+    Object.assign(d, { title: o.title, author: o.author, fandom: o.fandom, link: o.link, cover: o.cover, tldr: o.tldr,
+      rating: clamp(Math.round((parseFloat(o.rating) || 0) * 2) / 2, 0, 10), pages: +o.pages || '', words: +o.words || '', progress: clamp(+o.progress || 0, 0, 100),
+      ongoing: /^(yes|true|1)$/i.test(o.ongoing), startedAt: o.started || '', finishedAt: o.finished || (st === 'read' ? today() : ''), addedAt: o.added || today(),
+      genres: split(o.genres), tags: split(o.tags).map(x => x.toLowerCase()) });
+    d.collections = split(o.collections).map(n => { let c = S.collections.find(x => x.name.toLowerCase() === n.toLowerCase()); if (!c) { c = { id: uid(), name: n }; S.collections.push(c); } return c.id; });
+    if (have.has(key(d))) { skipped++; return; }
+    have.add(key(d)); S.items.push(d); added++;
+  });
+  save(); return { added, skipped };
+}
+function exportCSV() {
+  const txt = '\uFEFF' + toCSV();
+  S.settings.lastExport = new Date().toISOString(); save();
+  try {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([txt], { type: 'text/csv;charset=utf-8' }));
+    a.download = 'pagewise-' + today() + '.csv'; document.body.appendChild(a); a.click(); a.remove();
+  } catch (e) {}
+  const lx = $('#lastexp'); if (lx) lx.textContent = fmtStamp(S.settings.lastExport);
+  const ls = $('#lastsaved'); if (ls) ls.textContent = fmtStamp(S.settings.lastSaved);
+  toast('CSV exported · if nothing downloads, use “Copy CSV”');
+}
+
 /* ============ actions ============ */
 function commitDraft() {
   const d = E.d;
@@ -646,6 +704,9 @@ document.addEventListener('click', e => {
     /* settings */
     case 'settings': openSettings(); break;
     case 'clearAll': confirmDlg('Erase everything? This cannot be undone.', () => { S = blank(); save(); closeSheet(); render(false); toast('All data cleared'); }, 'Erase'); break;
+    case 'csvExport': exportCSV(); break;
+    case 'csvCopy': { const txt = toCSV(); S.settings.lastExport = new Date().toISOString(); save(); const ta = $('#csvtext'); ta.value = txt; ta.select(); try { navigator.clipboard.writeText(txt).then(() => toast('CSV copied'), () => toast('Select & copy the text')); } catch (er) { toast('Select & copy the text'); } break; }
+    case 'csvImport': { const r = importCSV($('#csvtext').value); if (!r) { toast('That doesn’t look like a Pagewise CSV'); break; } closeSheet(); render(false); toast('Imported ' + r.added + ' new' + (r.skipped ? ' · skipped ' + r.skipped + ' duplicates' : '')); break; }
     case 'exportCopy': { const ta = $('#xport'); ta.select(); try { navigator.clipboard.writeText(ta.value).then(() => toast('Copied'), () => toast('Select & copy manually')); } catch (er) { toast('Select & copy manually'); } break; }
     case 'importGo': try { const j = JSON.parse($('#xport').value); if (!Array.isArray(j.items)) throw 0; S = Object.assign(blank(), j); S.settings = Object.assign({ wpp: 300 }, S.settings); if (S.settings.scale !== 10) { S.items.forEach(i => { if (i.rating) i.rating = Math.max(1, i.rating * 2); }); S.settings.scale = 10; } save(); closeSheet(); render(false); toast('Imported ' + S.items.length + ' items'); } catch (er) { toast('That doesn’t look like a Pagewise backup'); } break;
   }
@@ -678,6 +739,11 @@ document.addEventListener('input', e => {
   if (f === 'cover') { /* preview refreshes on next render */ }
 });
 document.addEventListener('change', e => {
+  if (e.target.id === 'csvfile' && e.target.files[0]) {
+    const rd = new FileReader();
+    rd.onload = () => { const r = importCSV(String(rd.result)); if (!r) { toast('That doesn’t look like a Pagewise CSV'); return; } closeSheet(); render(false); toast('Imported ' + r.added + ' new' + (r.skipped ? ' · skipped ' + r.skipped + ' duplicates' : '')); };
+    rd.readAsText(e.target.files[0]); return;
+  }
   if (e.target.id === 'sort') { UI.sort = e.target.value; render(); }
   if (e.target.id === 'wpp') { render(); }
   if (e.target.dataset && e.target.dataset.f === 'cover' && E) renderEditor();
@@ -709,11 +775,18 @@ document.addEventListener('click', e => {
 
 function openSettings() {
   openSheet('<div class="sheet-head"><span style="width:60px"></span><h3>Settings</h3><button class="link strong" data-a="closeSheet">Done</button></div><div class="sheet-body">'
+    + '<div class="panel" style="margin-top:12px"><h3>Saved data</h3><div style="font-size:14px;line-height:1.8">Last saved: <b id="lastsaved">' + (fmtStamp(S.settings.lastSaved) || 'not yet') + '</b><br>Last exported: <b id="lastexp">' + (fmtStamp(S.settings.lastExport) || 'never') + '</b><br><span style="color:var(--mu)">' + S.items.length + ' items · ' + S.collections.length + ' collections</span></div></div>'
+    + '<label class="f">Export as CSV</label><div class="two"><button class="btn pri" data-a="csvExport" style="padding:12px">Download CSV</button><button class="btn" data-a="csvCopy" style="padding:12px">Copy CSV</button></div>'
+    + '<div class="note">Opens in Excel, Numbers or Google Sheets. “Copy CSV” puts the text below so you can paste it anywhere.</div>'
+    + '<label class="f">Import from CSV</label><input id="csvfile" type="file" accept=".csv,text/csv,text/plain" style="padding:10px">'
+    + '<textarea id="csvtext" placeholder="…or paste CSV text here" style="min-height:90px;font-size:12px;margin-top:8px"></textarea>'
+    + '<button class="btn blue block" data-a="csvImport" style="margin-top:8px;padding:12px">Import pasted CSV</button>'
+    + '<div class="note">Import adds new items and skips ones you already have (same title, author and type).</div>'
     + '<label class="f">Words per page (fan fiction → pages)</label><input id="wpp" type="number" inputmode="numeric" value="' + S.settings.wpp + '">'
-    + '<div class="note">Typical paperbacks run 250–350 words per page. Fic page counts in your Library and Report use this number.</div>'
-    + '<label class="f">Backup (copy to save, paste to restore)</label><textarea id="xport" style="min-height:110px;font-size:12px">' + esc(JSON.stringify(S)) + '</textarea>'
-    + '<div class="two"><button class="btn" data-a="exportCopy" style="padding:12px">Copy backup</button><button class="btn blue" data-a="importGo" style="padding:12px">Restore from text</button></div>'
-    + '<div class="note" style="margin-top:14px">Your data is stored on this device in your browser. Use the backup text to move it to another phone.</div>'
+    + '<div class="note">Typical paperbacks run 250–350 words per page.</div>'
+    + '<details style="margin-top:14px"><summary style="color:var(--mu);cursor:pointer;font-size:13px">Full backup (JSON, includes settings)</summary><textarea id="xport" style="min-height:90px;font-size:12px;margin-top:8px">' + esc(JSON.stringify(S)) + '</textarea>'
+    + '<div class="two" style="margin-top:8px"><button class="btn" data-a="exportCopy" style="padding:12px">Copy backup</button><button class="btn blue" data-a="importGo" style="padding:12px">Restore from text</button></div></details>'
+    + '<div class="note" style="margin-top:14px">Your data is stored on this device in your browser. Export a CSV now and then as a safety copy.</div>'
     + '<button class="btn" data-a="sample" style="margin-top:10px;width:100%;padding:12px">Load sample data</button>'
     + '<button class="btn danger" data-a="clearAll" style="margin-top:10px;width:100%;padding:12px">Erase all data</button></div>');
 }
